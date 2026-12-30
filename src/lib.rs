@@ -49,6 +49,8 @@
 //! ## Features
 //!
 //! `picking` **(default)** - Enables [picking] through the viewport.
+//! Pointer events keep the original pointer ID and logical window coordinates, so dragging
+//! a sprite works the same at any pixel size and in high resolution.
 //!
 //! ## Bevy Compatibility
 //!
@@ -111,10 +113,26 @@ impl Plugin for PixelCameraPlugin {
         #[cfg(feature = "picking")]
         {
             use bevy::picking::PickingSystems;
+            use bevy::picking::backend::ray::RayMap;
+            use bevy::picking::hover::{generate_hovermap, update_interactions};
+            use bevy::picking::pointer::PointerInput;
 
+            #[cfg(debug_assertions)]
             use crate::components::ViewportImage;
 
-            app.add_systems(First, viewport_picking.in_set(PickingSystems::PostInput));
+            app.add_systems(
+                PreUpdate,
+                (
+                    viewport_picking
+                        .in_set(PickingSystems::ProcessInput)
+                        .after(PointerInput::receive)
+                        .before(RayMap::repopulate),
+                    redirect_viewport_hits
+                        .in_set(PickingSystems::Hover)
+                        .after(generate_hovermap)
+                        .before(update_interactions),
+                ),
+            );
 
             // Remove when https://github.com/bevyengine/bevy/issues/23750 is fixed.
             #[cfg(debug_assertions)]

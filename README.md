@@ -62,6 +62,8 @@ to a pixel grid. It works by moving the canvas in the opposite direction of the 
 ## Features
 
 `picking` **(default)** - Enables [picking] through the viewport.
+Pointer events keep the original pointer ID and logical window coordinates, so dragging
+a sprite works the same at any pixel size and in high resolution.
 
 ## Bevy Compatibility
 
