@@ -5,13 +5,9 @@ use crate::components::{
 use bevy::camera::RenderTarget;
 use bevy::camera::visibility::RenderLayers;
 #[cfg(feature = "picking")]
-use bevy::ecs::message::MessageReader;
-#[cfg(feature = "picking")]
-use bevy::picking::events::PointerState;
-#[cfg(feature = "picking")]
 use bevy::picking::hover::HoverMap;
 #[cfg(feature = "picking")]
-use bevy::picking::pointer::{Location, PointerId, PointerInput, PointerLocation};
+use bevy::picking::pointer::{Location, PointerId, PointerLocation};
 use bevy::prelude::*;
 #[cfg(feature = "picking")]
 use bevy::sprite::Anchor;
@@ -217,114 +213,114 @@ pub(crate) fn update_high_resolution_viewport_size(
     Ok(())
 }
 
+/// A pointer used only to test hits on a viewport's texture.
 #[cfg(feature = "picking")]
-/// Handles picking logic.
-///
-/// Viewport entities that are being hovered or dragged will have all pointer inputs sent to them.
-///
-/// Based on [`bevy::ui::widget::viewport_picking`].
-pub fn viewport_picking(
+#[derive(Component)]
+pub(super) struct ViewportPointer {
+    viewport: Entity,
+    source: PointerId,
+}
+
+/// Project each pointer into the pixel camera's image before Bevy builds its picking rays.
+#[cfg(feature = "picking")]
+pub(super) fn viewport_picking(
     mut commands: Commands,
     pixel_cameras: Query<&ViewportEntities, Without<HighResolution>>,
-    viewport_cameras: Query<(&Camera, &GlobalTransform, &PointerId), With<ViewportCamera>>,
-    mut viewports: Query<
-        (
-            Entity,
-            &mut PointerLocation,
-            &GlobalTransform,
-            &Sprite,
-            &Anchor,
-        ),
-        With<ViewportImage>,
-    >,
-    hover_map: Res<HoverMap>,
-    pointer_state: Res<PointerState>,
-    mut pointer_inputs: MessageReader<PointerInput>,
+    viewport_cameras: Query<(&Camera, &GlobalTransform, &RenderTarget), With<ViewportCamera>>,
+    viewports: Query<(&GlobalTransform, &Sprite, &Anchor), With<ViewportImage>>,
+    primary_window: Query<Entity, With<PrimaryWindow>>,
+    pointers: Query<(&PointerId, &PointerLocation), Without<ViewportPointer>>,
+    mut projected: Query<(Entity, &ViewportPointer, &mut PointerLocation)>,
     images: Res<Assets<Image>>,
     texture_atlas_layouts: Res<Assets<TextureAtlasLayout>>,
 ) {
+    use bevy::asset::uuid::Uuid;
     use bevy::camera::NormalizedRenderTarget;
     use bevy::platform::collections::HashMap;
 
-    // Handle hovered entities.
-    let mut viewport_picks: HashMap<Entity, PointerId> = hover_map
-        .iter()
-        .flat_map(|(hover_pointer_id, hits)| {
-            hits.iter()
-                .filter(|(entity, _)| viewports.contains(**entity))
-                .map(|(entity, _)| (*entity, *hover_pointer_id))
-        })
+    // Each touch needs its own ray, even when several are over the same viewport.
+    let mut unused: HashMap<_, _> = projected
+        .iter_mut()
+        .map(|(entity, pointer, location)| ((pointer.viewport, pointer.source), (entity, location)))
         .collect();
 
-    // Handle dragged entities, which need to be considered for dragging in and out of viewports.
-    for ((pointer_id, _), pointer_state) in &pointer_state.pointer_buttons {
-        for &target in pointer_state
-            .dragging
-            .keys()
-            .filter(|&entity| viewports.contains(*entity))
-        {
-            viewport_picks.insert(target, *pointer_id);
+    for viewport in &pixel_cameras {
+        let Ok((camera, camera_transform, target)) = viewport_cameras.get(viewport.camera) else {
+            continue;
+        };
+        let Ok((sprite_transform, sprite, &anchor)) = viewports.get(viewport.sprite) else {
+            continue;
+        };
+
+        if !camera.is_active {
+            continue;
         }
-    }
-
-    for viewport_entities in &pixel_cameras {
-        let Ok((
-            viewport_entity,
-            mut viewport_pointer_location,
-            sprite_global_transform,
-            sprite_component,
-            &anchor,
-        )) = viewports.get_mut(viewport_entities.sprite)
-        else {
-            continue;
-        };
-
-        let Some(&pick_pointer_id) = viewport_picks.get(&viewport_entity) else {
-            // Lift the viewport pointer if it's not being used.
-            viewport_pointer_location.location = None;
-            continue;
-        };
-
-        let Ok((viewport_camera, viewport_camera_transform, &viewport_pointer_id)) =
-            viewport_cameras.get(viewport_entities.camera)
-        else {
-            continue;
-        };
-
-        for input in pointer_inputs
-            .read()
-            .filter(|i| i.pointer_id == pick_pointer_id)
-        {
-            // Map the physical window screen-space coordinate into the logical world-space coordinate
-            let Ok(world_pos) = viewport_camera
-                .viewport_to_world_2d(viewport_camera_transform, input.location.position)
+        let world_to_sprite = sprite_transform.affine().inverse();
+        for (&source, pointer) in &pointers {
+            let Some(location) = pointer.location() else {
+                continue;
+            };
+            if !location.is_in_viewport(camera, target, &primary_window) {
+                continue;
+            }
+            let Ok(world_pos) = camera.viewport_to_world_2d(camera_transform, location.position)
             else {
                 continue;
             };
 
-            // Align to the specific viewport Sprite's rotated/scaled plane
-            let local_pos = sprite_global_transform
-                .affine()
-                .inverse()
-                .transform_point3(world_pos.extend(0.0))
-                .xy();
-
-            let logical_pos = sprite_component
-                .compute_pixel_space_point(local_pos, anchor, &images, &texture_atlas_layouts)
-                .unwrap_or_else(|v| v); // We don't care if the point goes out of bounds.
-
-            let location: Location = Location {
-                position: logical_pos,
-                target: NormalizedRenderTarget::Image(sprite_component.image.clone().into()),
+            let local_pos = world_to_sprite.transform_point3(world_pos.extend(0.0)).xy();
+            let Ok(position) = sprite.compute_pixel_space_point(
+                local_pos,
+                anchor,
+                &images,
+                &texture_atlas_layouts,
+            ) else {
+                continue;
+            };
+            let location = Location {
+                position,
+                target: NormalizedRenderTarget::Image(sprite.image.clone().into()),
             };
 
-            viewport_pointer_location.location = Some(location.clone());
+            if let Some((_, mut pointer)) = unused.remove(&(viewport.sprite, source)) {
+                pointer.set_if_neq(PointerLocation::new(location));
+            } else {
+                commands.spawn((
+                    ViewportPointer {
+                        viewport: viewport.sprite,
+                        source,
+                    },
+                    PointerId::Custom(Uuid::new_v4()),
+                    PointerLocation::new(location),
+                ));
+            }
+        }
+    }
 
-            commands.write_message(PointerInput {
-                location,
-                pointer_id: viewport_pointer_id,
-                action: input.action,
-            });
+    for (entity, _) in unused.into_values() {
+        commands.entity(entity).despawn();
+    }
+}
+
+/// Bevy computes drag deltas from successive input positions. Route the hits back
+/// to the original pointer so those positions stay in logical window pixels.
+#[cfg(feature = "picking")]
+pub(super) fn redirect_viewport_hits(
+    mut hover_map: ResMut<HoverMap>,
+    projected: Query<(&PointerId, &ViewportPointer)>,
+) {
+    for (id, pointer) in &projected {
+        let [Some(hits), source] = hover_map.get_disjoint_mut([id, &pointer.source]) else {
+            continue;
+        };
+        // Only replace a visible viewport. A higher layer may be blocking it.
+        if let Some(source) = source
+            && !hits.is_empty()
+            && source.remove(&pointer.viewport).is_some()
+        {
+            source.extend(hits.drain());
+        } else {
+            hits.clear();
         }
     }
 }
@@ -333,14 +329,151 @@ pub fn viewport_picking(
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
     #[cfg(feature = "picking")]
-    use bevy::picking::pointer::PointerMap;
+    fn picking_app() -> (App, Entity, Entity, Location) {
+        use crate::{PixelCameraPlugin, viewport::ViewportScalingMode};
+        use bevy::camera::visibility::ViewVisibility;
+        use bevy::render::{camera::camera_system, texture::ManualTextureViews};
+
+        let mut app = App::new();
+        app.add_plugins((
+            TaskPoolPlugin::default(),
+            TransformPlugin,
+            AssetPlugin::default(),
+            ImagePlugin::default(),
+            WindowPlugin::default(),
+            PickingPlugin,
+            InteractionPlugin,
+            SpritePickingPlugin,
+            PixelCameraPlugin,
+        ))
+        .init_resource::<ManualTextureViews>()
+        .init_asset::<TextureAtlasLayout>()
+        .insert_resource(SpritePickingSettings {
+            picking_mode: SpritePickingMode::BoundingBox,
+            ..default()
+        })
+        .add_systems(PostUpdate, camera_system);
+
+        let world = app.world_mut();
+        let (window, window_info) = world
+            .query_filtered::<(Entity, &Window), With<PrimaryWindow>>()
+            .single(world)
+            .unwrap();
+        // Aim off center so picking would miss if we passed window coordinates to the image.
+        let start = window_info.size() * 0.5 + Vec2::new(80.0, 0.0);
+        let target = RenderTarget::default().normalize(Some(window)).unwrap();
+        let camera = world
+            .spawn(PixelCamera::from_size(ViewportScalingMode::PixelSize(4.0)))
+            .id();
+        let viewport = world.get::<ViewportEntities>(camera).unwrap().sprite;
+        world.entity_mut(viewport).insert(ViewVisibility::VISIBLE);
+        let sprite = world
+            .spawn((
+                Sprite::from_color(Color::WHITE, Vec2::splat(12.0)),
+                Transform::from_xyz(20.0, 0.0, 0.0),
+                Pickable::default(),
+                ViewVisibility::VISIBLE,
+            ))
+            .id();
+
+        app.update();
+        (
+            app,
+            camera,
+            sprite,
+            Location {
+                position: start,
+                target,
+            },
+        )
+    }
+
+    #[cfg(feature = "picking")]
+    #[test]
+    fn dragging_a_pixel_sprite_uses_window_pixels() {
+        use bevy::picking::pointer::{PointerAction, PointerButton, PointerInput};
+
+        let (mut app, camera, sprite, start) = picking_app();
+        let input = |offset, action| {
+            let mut location = start.clone();
+            location.position += offset;
+            PointerInput::new(PointerId::Mouse, location, action)
+        };
+        let motion = |offset, delta| input(offset, PointerAction::Move { delta });
+        let button = PointerButton::Primary;
+        app.world_mut().spawn(PointerId::Mouse);
+        app.world_mut().write_message(motion(-Vec2::X, Vec2::X));
+        app.update();
+        app.world_mut().write_message(motion(Vec2::ZERO, Vec2::X));
+        app.world_mut()
+            .write_message(input(Vec2::ZERO, PointerAction::Press(button)));
+        app.update();
+
+        // Both moves contribute to the drag even though Bevy only picks at the last position.
+        let first = Vec2::new(8.0, -4.0);
+        let second = Vec2::new(-3.0, 6.0);
+        let end = first + second;
+        app.world_mut().write_message(motion(first, first));
+        app.world_mut().write_message(motion(end, second));
+        app.update();
+        let drags: Vec<_> = app
+            .world()
+            .resource::<Messages<PointerDrag>>()
+            .iter_current_update_messages()
+            .map(|drag| (drag.entity, drag.delta, drag.distance))
+            .collect();
+        assert_eq!(drags, [(sprite, first, first), (sprite, second, end)]);
+
+        // Switching resolution during a drag must not lose the original pointer.
+        app.world_mut().entity_mut(camera).insert(HighResolution);
+        app.update();
+        app.world_mut()
+            .write_message(input(end, PointerAction::Release(button)));
+        app.update();
+        let ends: Vec<_> = app
+            .world()
+            .resource::<Messages<PointerDragEnd>>()
+            .iter_current_update_messages()
+            .map(|drag| (drag.entity, drag.pointer.id, drag.distance))
+            .collect();
+        assert_eq!(ends, [(sprite, PointerId::Mouse, end)]);
+    }
+
+    #[cfg(feature = "picking")]
+    #[test]
+    fn high_resolution_overlay_blocks_picking_through_the_viewport() {
+        use bevy::camera::visibility::ViewVisibility;
+
+        let (mut app, _, sprite, start) = picking_app();
+        let touch = PointerId::Touch(1);
+        app.world_mut().spawn((touch, PointerLocation::new(start)));
+        let overlay = app
+            .world_mut()
+            .spawn((
+                Sprite::from_color(Color::WHITE, Vec2::splat(12.0)),
+                Transform::from_xyz(20.0, 0.0, 1.0),
+                RenderLayers::layer(1),
+                Pickable::default(),
+                ViewVisibility::VISIBLE,
+            ))
+            .id();
+        app.update();
+        app.update();
+        let hovered = &app.world().resource::<HoverMap>()[&touch];
+        assert!(hovered.contains_key(&overlay));
+        assert!(!hovered.contains_key(&sprite));
+
+        // Re-evaluate the pick without a new move event.
+        app.world_mut().despawn(overlay);
+        app.update();
+        assert!(app.world().resource::<HoverMap>()[&touch].contains_key(&sprite));
+    }
 
     #[test]
     fn viewport_tracks_camera_activation_and_reactivation() {
         let mut app = App::new();
-        #[cfg(feature = "picking")]
-        app.init_resource::<PointerMap>();
         app.add_plugins((
             TaskPoolPlugin::default(),
             AssetPlugin::default(),

@@ -5,18 +5,12 @@ use bevy::camera::RenderTarget;
 use bevy::camera::visibility::RenderLayers;
 use bevy::ecs::entity_disabling::Disabled;
 use bevy::ecs::lifecycle::HookContext;
-#[cfg(feature = "picking")]
-use bevy::picking::pointer::PointerLocation;
 use bevy::prelude::*;
 use bevy::render::render_resource::{TextureFormat, TextureUsages};
 use bevy::window::PrimaryWindow;
 use std::mem;
 
-#[cfg(feature = "picking")]
-use bevy::asset::uuid::Uuid;
 use bevy::ecs::world::DeferredWorld;
-#[cfg(feature = "picking")]
-use bevy::picking::pointer::PointerId;
 
 use crate::viewport::ViewportScalingMode;
 
@@ -143,8 +137,6 @@ impl PixelCamera {
                 render_target,
                 pixel_camera.viewport_layers.clone(),
                 ViewportCamera,
-                #[cfg(feature = "picking")]
-                PointerId::Custom(Uuid::new_v4()),
             );
             let viewport_sprite = (
                 Sprite::from_image(viewport_image_handle.clone()),
@@ -152,7 +144,7 @@ impl PixelCamera {
                 ViewportImage,
                 Transform::from_xyz(0.0, 0.0, -10.0),
                 #[cfg(feature = "picking")]
-                (Pickable::default(), PointerLocation::default()),
+                Pickable::default(),
             );
             let mut viewport_camera_id = Entity::PLACEHOLDER;
             let mut viewport_sprite_id = Entity::PLACEHOLDER;
@@ -375,8 +367,6 @@ fn validate_layers(
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    #[cfg(feature = "picking")]
-    use bevy::picking::pointer::PointerMap;
     use std::assert_matches;
 
     #[test]
@@ -588,10 +578,6 @@ mod tests {
 
     fn test_app() -> App {
         let mut app = App::new();
-
-        // PointerId hooks in Bevy 0.20 require the map normally added by PickingPlugin.
-        #[cfg(feature = "picking")]
-        app.init_resource::<PointerMap>();
 
         app.add_plugins((
             TaskPoolPlugin::default(),
